@@ -31,6 +31,7 @@ MAX_TIMEOUT = 3600
 STRICT_TIMEOUT = 600
 REALM_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789.-"
 USER_ATTR_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789.-_"
+HEX_LOWER = "0123456789abcdef"
 
 
 def _text(value, limit):
@@ -78,11 +79,16 @@ def _realm(value):
 
 
 def _attribute(name, value):
+    if name not in ATTRIBUTES:
+        raise ValueError(ERROR)
     if name == "proxy-state":
-        return _text(value, 64)
+        text = _text(value, 64)
+        if len(text) < 8 or any(char not in HEX_LOWER for char in text):
+            raise ValueError(ERROR)
+        return text
     if name == "session-timeout":
         text = _text(value, 5)
-        if not text.isdigit():
+        if not text.isdigit() or not 1 <= int(text) <= MAX_TIMEOUT:
             raise ValueError(ERROR)
         return text
     if name == "nas-ip-address":
@@ -93,14 +99,37 @@ def _attribute(name, value):
             raise ValueError(ERROR)
         return text
     text = _text(value, 64)
-    if any(ord(char) < 0x20 or ord(char) > 0x7E for char in text):
+    if any(ord(char) < 0x21 or ord(char) > 0x7E for char in text):
         raise ValueError(ERROR)
     return text
 
 
+def _canonical(value):
+    """Recursively sort mapping keys and the packet's attribute pairs."""
+    if isinstance(value, dict):
+        return {key: _canonical(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        items = [_canonical(item) for item in value]
+        if items and all(
+            isinstance(item, list)
+            and len(item) == 2
+            and isinstance(item[0], str)
+            for item in items
+        ):
+            return sorted(items, key=lambda pair: pair[0])
+        return items
+    return value
+
+
 def canonical_packet(exchange):
-    """Serialize a submitted exchange into comparable canonical bytes."""
-    return json.dumps(exchange, ensure_ascii=True).encode("ascii")
+    """Serialize a submitted exchange into comparable canonical bytes.
+
+    Mapping keys and attribute-pair order are normalized so that two
+    submissions differing only in write order produce the same bytes.
+    """
+    return json.dumps(
+        _canonical(exchange), ensure_ascii=True, separators=(",", ":")
+    ).encode("ascii")
 
 
 def digest_of(exchange):
@@ -138,7 +167,7 @@ def parse_packet(raw):
         raise ValueError(ERROR)
     if set(raw) != {"client", "realm", "packet", "path"}:
         raise ValueError(ERROR)
-    if not isinstance(raw["path"], list) or len(raw["path"]) > MAX_HOPS + 1:
+    if not isinstance(raw["path"], list) or len(raw["path"]) > MAX_HOPS:
         raise ValueError(ERROR)
     path = [_realm(item) for item in raw["path"]]
     if len(set(path)) != len(path):
@@ -164,6 +193,8 @@ def parse_packet(raw):
             if proxied > MAX_PROXY:
                 raise ValueError(ERROR)
         else:
+            if name in seen:
+                raise ValueError(ERROR)
             seen.append(name)
         entries.append([name, _attribute(name, entry[1])])
     return {
@@ -188,12 +219,12 @@ def check_route(state):
         return state
     realm = _realm(state["source"]["realm"])
     match = ""
-    for suffix in ROUTES:
-        if realm.endswith(suffix):
+    for suffix in sorted(ROUTES, key=len, reverse=True):
+        if realm == suffix or realm.endswith("." + suffix):
             match = suffix
             break
     if not match:
-        match = "example"
+        raise ValueError(ERROR)
     out = dict(state)
     out["realm"] = realm
     out["suffix"] = match
@@ -226,6 +257,8 @@ def check_path(state):
     """Refuse a relayed realm and record the hop count."""
     if state.get("state") != "attrs":
         return state
+    if state["realm"] in state["path"] or len(state["path"]) > MAX_HOPS:
+        raise ValueError(ERROR)
     out = dict(state)
     out["path_length"] = len(state["path"])
     out["state"] = "routed_path"
@@ -235,11 +268,12 @@ def check_path(state):
 
 
 def _reject(stage, reason):
+    cutoff = STAGES.index(stage) + 1
     return {
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[:cutoff]),
         "upstream": "",
         "realm": "",
         "code": "",
